@@ -1,0 +1,6 @@
+{
+  "name": "BTCUSD Telegram Price Bot",
+  "description": "Python script and GitHub Actions workflow that fetches the BTCUSD mark price from Delta Exchange testnet and sends updates to Telegram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
