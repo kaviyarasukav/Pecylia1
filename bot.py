@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 BASE_URL = "https://api.india.delta.exchange"
-USD_TO_INR_RATE = 85.0  # Delta Exchange India fixed conversion rate
 
 # Multi-timeframe setup: 1H trend direction + 15m entry signal
 TREND_RESOLUTION = "1h"
@@ -25,8 +24,23 @@ SL_ATR_MULTIPLIER = 1.5
 TP_ATR_MULTIPLIER = 3.0  # 1:2 Risk-to-Reward
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Top 3 most liquid major perpetuals on Delta Exchange India under Rs. 100 per contract
-ASSETS = ["XRPUSD", "DOTUSD", "ADAUSD"]
+# Top 14 high-liquidity major perpetual futures on Delta Exchange India
+ASSETS = [
+    "BTCUSD",
+    "ETHUSD",
+    "SOLUSD",
+    "XRPUSD",
+    "AAVEUSD",
+    "UNIUSD",
+    "LTCUSD",
+    "DOGEUSD",
+    "LINKUSD",
+    "BNBUSD",
+    "DOTUSD",
+    "AVAXUSD",
+    "ADAUSD",
+    "NEARUSD",
+]
 
 REQUEST_TIMEOUT_SECONDS = 20
 MAX_RETRIES = 3
@@ -59,6 +73,8 @@ def is_truthy(raw: str) -> bool:
 
 
 def format_usd(price: float) -> str:
+    if abs(price) < 0.2:
+        return f"${price:,.5f}"
     if abs(price) < 10:
         return f"${price:,.4f}"
     return f"${price:,.2f}"
@@ -91,23 +107,6 @@ def http_get_json(url: str, params: dict | None = None) -> dict:
             raise
     assert last_error is not None
     raise last_error
-
-
-def fetch_contract_values() -> dict[str, float]:
-    target = set(ASSETS)
-    try:
-        payload = http_get_json(
-            f"{BASE_URL}/v2/products",
-            params={"contract_types": "perpetual_futures", "states": "live"},
-        )
-        products = payload.get("result") or []
-        return {
-            p["symbol"]: float(p.get("contract_value") or 1.0)
-            for p in products
-            if p.get("symbol") in target
-        }
-    except Exception:
-        return {symbol: 1.0 for symbol in target}
 
 
 def fetch_mark_price(symbol: str) -> float:
@@ -236,10 +235,8 @@ def send_telegram_message(token: str, chat_id: str, text: str) -> None:
             raise RuntimeError(f"Telegram network error: {exc}") from exc
 
 
-def analyze_asset(symbol: str, contract_value: float, now_ts: int) -> tuple[str, bool, int]:
+def analyze_asset(symbol: str, now_ts: int) -> tuple[str | None, str, int]:
     mark_price = fetch_mark_price(symbol)
-    contract_inr = mark_price * contract_value * USD_TO_INR_RATE
-
     htf_trend = determine_htf_trend(symbol, now_ts)
     candles_15m = fetch_closed_candles(symbol, ENTRY_RESOLUTION, ENTRY_SECONDS, now_ts)
     last_close_ts = int(candles_15m[-1]["time"]) + ENTRY_SECONDS
@@ -258,16 +255,9 @@ def analyze_asset(symbol: str, contract_value: float, now_ts: int) -> tuple[str,
     crossed_above = ema9[-2] <= ema21[-2] and ema9[-1] > ema21[-1]
     crossed_below = ema9[-2] >= ema21[-2] and ema9[-1] < ema21[-1]
 
-    lines = [
-        f"{symbol} (Rs.{contract_inr:,.2f}/contract) — {format_usd(mark_price)}",
-        f"  1H Trend: {htf_trend}",
-        f"  15m EMA9/21: {format_usd(ema9[-1])} / {format_usd(ema21[-1])}",
-        f"  15m RSI(14): {rsi:.1f} | Vol: {vol_ratio:.2f}x avg",
-    ]
+    summary_line = f"{symbol}: {format_usd(mark_price)} | 1H {htf_trend} | RSI {rsi:.0f}"
 
-    is_actionable = False
     if crossed_above:
-        is_actionable = True
         reasons = []
         if htf_trend != "UPTREND":
             reasons.append(f"1H {htf_trend}")
@@ -275,13 +265,20 @@ def analyze_asset(symbol: str, contract_value: float, now_ts: int) -> tuple[str,
             reasons.append(f"RSI {rsi:.1f}")
         if vol_ratio < 1.0:
             reasons.append(f"Vol {vol_ratio:.1f}x")
+        strength = "STRONG" if not reasons else f"WEAK: {', '.join(reasons)}"
         sl = mark_price - (SL_ATR_MULTIPLIER * atr)
         tp = mark_price + (TP_ATR_MULTIPLIER * atr)
-        label = "STRONG BUY" if not reasons else f"BUY (Weak: {', '.join(reasons)})"
-        lines.append(f"  Signal: {label}")
-        lines.append(f"  Entry: {format_usd(mark_price)} | SL: {format_usd(sl)} | TP: {format_usd(tp)}")
-    elif crossed_below:
-        is_actionable = True
+        signal_block = "\n".join(
+            [
+                f"BUY — {symbol} [{strength}]",
+                f"Entry: {format_usd(mark_price)}",
+                f"SL: {format_usd(sl)} | TP: {format_usd(tp)} (1:2)",
+                f"1H: {htf_trend} | RSI: {rsi:.1f} | Vol: {vol_ratio:.1f}x",
+            ]
+        )
+        return signal_block, summary_line, last_close_ts
+
+    if crossed_below:
         reasons = []
         if htf_trend != "DOWNTREND":
             reasons.append(f"1H {htf_trend}")
@@ -289,22 +286,26 @@ def analyze_asset(symbol: str, contract_value: float, now_ts: int) -> tuple[str,
             reasons.append(f"RSI {rsi:.1f}")
         if vol_ratio < 1.0:
             reasons.append(f"Vol {vol_ratio:.1f}x")
+        strength = "STRONG" if not reasons else f"WEAK: {', '.join(reasons)}"
         sl = mark_price + (SL_ATR_MULTIPLIER * atr)
         tp = mark_price - (TP_ATR_MULTIPLIER * atr)
-        label = "STRONG SELL" if not reasons else f"SELL (Weak: {', '.join(reasons)})"
-        lines.append(f"  Signal: {label}")
-        lines.append(f"  Entry: {format_usd(mark_price)} | SL: {format_usd(sl)} | TP: {format_usd(tp)}")
-    else:
-        ltf = "Bullish" if ema9[-1] > ema21[-1] else "Bearish"
-        lines.append(f"  Signal: WAIT (15m {ltf})")
+        signal_block = "\n".join(
+            [
+                f"SELL — {symbol} [{strength}]",
+                f"Entry: {format_usd(mark_price)}",
+                f"SL: {format_usd(sl)} | TP: {format_usd(tp)} (1:2)",
+                f"1H: {htf_trend} | RSI: {rsi:.1f} | Vol: {vol_ratio:.1f}x",
+            ]
+        )
+        return signal_block, summary_line, last_close_ts
 
-    return "\n".join(lines), is_actionable, last_close_ts
+    return None, summary_line, last_close_ts
 
 
 def main() -> int:
     telegram_token = normalize_telegram_token(os.environ.get("TELEGRAM_TOKEN", ""))
     telegram_chat_id = clean_env_value(os.environ.get("TELEGRAM_CHAT_ID", ""))
-    only_alerts = is_truthy(os.environ.get("ONLY_ALERTS", "false"))
+    only_alerts = is_truthy(os.environ.get("ONLY_ALERTS", "true"))
 
     if not telegram_token or not telegram_chat_id:
         print(
@@ -314,27 +315,23 @@ def main() -> int:
         return 1
 
     now_ts = int(time.time())
-    contract_values = fetch_contract_values()
-
-    sections: list[str] = []
-    any_signal = False
+    signal_blocks: list[str] = []
+    summary_lines: list[str] = []
     candle_close_ts: int | None = None
     error_count = 0
 
     for symbol in ASSETS:
         try:
-            block, actionable, close_ts = analyze_asset(
-                symbol, contract_values.get(symbol, 1.0), now_ts
-            )
-            sections.append(block)
-            if actionable:
-                any_signal = True
+            signal_block, summary_line, close_ts = analyze_asset(symbol, now_ts)
+            if signal_block:
+                signal_blocks.append(signal_block)
+            summary_lines.append(summary_line)
             candle_close_ts = close_ts
         except Exception as exc:
             error_count += 1
-            err_msg = f"{symbol}\n  Error: {exc}"
-            sections.append(err_msg)
-            print(err_msg, file=sys.stderr)
+            err_line = f"{symbol}: Error ({exc})"
+            summary_lines.append(err_line)
+            print(err_line, file=sys.stderr)
 
     run_ist = datetime.fromtimestamp(now_ts, IST).strftime("%Y-%m-%d %H:%M IST")
     candle_label = (
@@ -343,20 +340,29 @@ def main() -> int:
         else "N/A"
     )
 
-    header = "\n".join(
-        [
-            "Delta India MTF Signals (1H Trend + 15m Entry)",
-            f"15m Candle Closed: {candle_label}",
-            f"Checked At: {run_ist}",
-            "",
-        ]
-    )
-    message = header + "\n\n".join(sections)
+    if signal_blocks:
+        message = "\n".join(
+            [
+                "DIRECT FUTURES SIGNALS (1H + 15m)",
+                f"Candle Closed: {candle_label} | Checked: {run_ist}",
+                "",
+                "\n\n".join(signal_blocks),
+            ]
+        )
+    else:
+        if only_alerts:
+            print("No BUY/SELL signal on this candle (ONLY_ALERTS=true). Skipping Telegram.")
+            print("\n".join(summary_lines))
+            return 1 if error_count == len(ASSETS) else 0
 
-    if only_alerts and not any_signal:
-        print("No BUY/SELL signal on this candle (ONLY_ALERTS=true). Skipping Telegram.")
-        print(message)
-        return 1 if error_count == len(ASSETS) else 0
+        message = "\n".join(
+            [
+                "No BUY/SELL Signal (1H + 15m Scan)",
+                f"Candle Closed: {candle_label} | Checked: {run_ist}",
+                "",
+                "\n".join(summary_lines),
+            ]
+        )
 
     try:
         send_telegram_message(telegram_token, telegram_chat_id, message)
